@@ -31,7 +31,122 @@ jobs:
           npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
           npx cap init Ledger com.myledger.app --web-dir www
           npx cap add android
-          npx cap sync android
+
+      - name: Add native Ledger backup plugin
+        run: |
+          mkdir -p android/app/src/main/java/com/myledger/app
+
+          cat > android/app/src/main/java/com/myledger/app/LedgerBackupPlugin.java <<'EOF'
+          package com.myledger.app;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+
+          import com.getcapacitor.ActivityResult;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.ActivityCallback;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+
+          import java.io.OutputStream;
+          import java.nio.charset.StandardCharsets;
+
+          @CapacitorPlugin(name = "LedgerBackup")
+          public class LedgerBackupPlugin extends Plugin {
+
+              @PluginMethod
+              public void saveBackup(PluginCall call) {
+                  String json = call.getString("json");
+                  String fileName = call.getString("fileName");
+
+                  if (json == null || json.isEmpty()) {
+                      call.reject("There is no backup data to save.");
+                      return;
+                  }
+
+                  if (fileName == null || fileName.isEmpty()) {
+                      fileName = "ledger-backup.json";
+                  }
+
+                  Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                  intent.addCategory(Intent.CATEGORY_OPENABLE);
+                  intent.setType("application/json");
+                  intent.putExtra(Intent.EXTRA_TITLE, fileName);
+
+                  startActivityForResult(call, intent, "saveBackupResult");
+              }
+
+              @ActivityCallback
+              private void saveBackupResult(PluginCall call, ActivityResult result) {
+                  if (call == null) return;
+
+                  if (result == null || result.getResultCode() != Activity.RESULT_OK) {
+                      JSObject response = new JSObject();
+                      response.put("saved", false);
+                      response.put("cancelled", true);
+                      call.resolve(response);
+                      return;
+                  }
+
+                  Intent data = result.getData();
+                  Uri uri = data != null ? data.getData() : null;
+
+                  if (uri == null) {
+                      call.reject("Android did not provide a save location.");
+                      return;
+                  }
+
+                  try {
+                      String json = call.getString("json");
+
+                      if (json == null) {
+                          call.reject("Backup data is no longer available.");
+                          return;
+                      }
+
+                      try (OutputStream output =
+                               getContext().getContentResolver().openOutputStream(uri)) {
+
+                          if (output == null) {
+                              call.reject("Could not open the selected save location.");
+                              return;
+                          }
+
+                          output.write(json.getBytes(StandardCharsets.UTF_8));
+                          output.flush();
+                      }
+
+                      JSObject response = new JSObject();
+                      response.put("saved", true);
+                      call.resolve(response);
+
+                  } catch (Exception e) {
+                      call.reject("Backup could not be saved: " + e.getMessage(), e);
+                  }
+              }
+          }
+          EOF
+
+          cat > android/app/src/main/java/com/myledger/app/MainActivity.java <<'EOF'
+          package com.myledger.app;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(LedgerBackupPlugin.class);
+                  super.onCreate(savedInstanceState);
+              }
+          }
+          EOF
+
+      - name: Sync Capacitor
+        run: npx cap sync android
 
       - name: Build debug APK
         working-directory: android
