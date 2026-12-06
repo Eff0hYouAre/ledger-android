@@ -74,7 +74,7 @@ input[type=file]{padding:9px;font-size:12px}input[type=date]{min-width:0}textare
 <script>
 'use strict';
 const $=s=>document.querySelector(s),KEY='ledger.v2',OLDKEY='ledger.v1';
-let D={schemaVersion:2,pin:'',people:[],items:[],settings:{theme:'system',backupReminderDays:30,lastBackupAt:''}},V={page:'lock'},tab='lent',photoDraft=null,toastTimer,lastPersistedJSON=null,storageReadFailed=false;
+let D={schemaVersion:2,pin:'',people:[],items:[],settings:{theme:'system',backupReminderDays:30,lastBackupAt:''}},V={page:'lock'},tab='lent',chosenType=null,photoDraft=null,toastTimer,lastPersistedJSON=null,storageReadFailed=false;
 const today=()=>{const d=new Date();d.setMinutes(d.getMinutes()-d.getTimezoneOffset());return d.toISOString().slice(0,10)};
 const dateAfter=days=>{const d=new Date();d.setDate(d.getDate()+days);return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`};
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -167,7 +167,7 @@ function persist(){
 }
 function ensurePeople(){D.people=Array.isArray(D.people)?D.people:[];D.items.forEach(i=>{i.pays=i.pays||[];i.adjustments=i.adjustments||[];if(!i.personId||!D.people.some(p=>p.id===i.personId)){let p=D.people.find(p=>norm(p.name)===norm(i.name)&&(!p.phone||!i.phone||p.phone===i.phone));if(!p){p={id:uid(),name:i.name||'Unknown person',phone:i.phone||''};D.people.push(p)}i.personId=p.id}})}
 function applyTheme(){const t=D.settings.theme;if(t==='dark'||(t==='system'&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches))document.documentElement.dataset.theme='dark';else document.documentElement.dataset.theme='light'}
-function go(page,id){V={page,id};photoDraft=null;render();window.scrollTo(0,0)}
+function go(page,id){V={page,id};if(page==='form')chosenType=null;photoDraft=null;render();window.scrollTo(0,0)}
 function sums(type){const out={};D.items.filter(i=>i.type===type&&isOpen(i)).forEach(i=>out[i.cur]=(out[i.cur]||0)+bal(i));const a=Object.entries(out);return a.length?a.map(([c,n])=>`<span class="amount ${type==='lent'?'green':'red'}">${money(n,c)}</span>`).join(''):'<span class="muted small">Nothing outstanding</span>'}
 function netPositionMarkup(){
   const currencies=[...new Set(D.items.filter(isOpen).map(i=>i.cur))].sort();
@@ -208,6 +208,13 @@ function refreshPeople(){const target=$('#people-results');if(target)target.inne
 function peoplePage(){return shell(`<div class="top"><div><p class="sub">CONTACTS & BALANCES</p><p class="brand">People</p></div><button class="iconbtn" onclick="go('home')">Home</button></div><label for="people-search">Search people</label><input id="people-search" type="search" aria-label="Search people by name or phone" placeholder="Name or phone number" value="${esc(V.query||'')}" oninput="V.query=this.value;refreshPeople()"><div id="people-results">${peopleResultsMarkup()}</div>`)}
 function personPage(){const p=D.people.find(x=>x.id===V.id);if(!p)return peoplePage();const rows=D.items.filter(i=>i.personId===p.id).sort((a,b)=>(b.date||'').localeCompare(a.date||''));return shell(`<button class="linkbtn" onclick="go('people')">← People</button><div class="person" style="margin:18px 0"><div class="avatar">${esc(p.name.slice(0,1).toUpperCase())}</div><div><h1 style="margin:0">${esc(p.name)}</h1><div class="muted">${esc(p.phone||'No phone number')}</div></div></div><div class="row"><h2>Debt history</h2><button class="linkbtn" onclick="personStatement('${p.id}')">Export statement</button></div>${rows.length?rows.map(itemCard).join(''):'<div class="empty">No debts for this person.</div>'}<button class="btn secondary" onclick="editPerson('${p.id}')">Edit person details</button><button class="btn secondary" onclick="newDebtForPerson('${p.id}')">＋ Add debt for this person</button>`) }
 function newDebtForPerson(id){V={page:'form',personId:id};render();window.scrollTo(0,0)}
+function chooseType(type){
+  if(!['lent','owed'].includes(type))return;
+  chosenType=type;
+  const lent=$('#type-lent'),owed=$('#type-owed');
+  if(lent){lent.classList.toggle('active',type==='lent');lent.setAttribute('aria-pressed',String(type==='lent'))}
+  if(owed){owed.classList.toggle('active',type==='owed');owed.setAttribute('aria-pressed',String(type==='owed'))}
+}
 function formPage(){
   const old=V.id?D.items.find(x=>x.id===V.id):null,selectedPerson=D.people.find(p=>p.id===V.personId);
   const i=old||{type:tab,name:selectedPerson?.name||'',phone:selectedPerson?.phone||'',cur:'KES',amount:'',rate:0,date:today(),due:'',notes:'',personId:V.personId||''};
