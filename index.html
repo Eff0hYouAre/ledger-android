@@ -242,20 +242,53 @@ function toggleSettled(id){const i=D.items.find(x=>x.id===id);if(!i.settled&&bal
 function deleteDebt(id){const i=D.items.find(x=>x.id===id);if(!confirm(`Delete the debt record for ${i.name}? Its payment and correction history will also be deleted. This cannot be undone unless you have a backup.`))return;D.items=D.items.filter(x=>x.id!==id);persist();go('list')}
 function editPerson(id){const p=D.people.find(x=>x.id===id),name=prompt('Person name:',p.name);if(name===null)return;if(!name.trim()){toast('Name cannot be empty.');return}const phone=prompt('Phone number:',p.phone||'');if(phone===null)return;p.name=name.trim();p.phone=phone.trim();D.items.filter(i=>i.personId===id).forEach(i=>{i.name=p.name;i.phone=p.phone});persist();render()}
 function downloadBlob(blob,name){const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;a.style.display='none';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000)}
+
 async function backup(){
   toast('Preparing your Ledger backup…');
-  const payload={app:'Ledger',schemaVersion:2,exportedAt:new Date().toISOString(),people:D.people,items:D.items,settings:D.settings};
-  let file;try{file=new File([JSON.stringify(payload,null,2)],`ledger-backup-${today()}.json`,{type:'application/json'});}catch(e){toast('This device could not prepare the backup file.');return;}
+
+  const payload={
+    app:'Ledger',
+    schemaVersion:2,
+    exportedAt:new Date().toISOString(),
+    people:D.people,
+    items:D.items,
+    settings:D.settings
+  };
+
+  const plugin=window.Capacitor?.Plugins?.LedgerBackup;
+
+  if(!plugin||typeof plugin.saveBackup!=='function'){
+    toast('Native backup is unavailable. Please use the installed Ledger Android app.');
+    return;
+  }
+
   try{
-    if(navigator.share&&navigator.canShare&&navigator.canShare({files:[file]})){
-      await navigator.share({files:[file],title:'Ledger backup'});
-      D.settings.lastBackupAt=today();if(persist())toast('Backup shared. Keep a copy somewhere safe.');
+    const result=await plugin.saveBackup({
+      json:JSON.stringify(payload,null,2),
+      fileName:`ledger-backup-${today()}.json`
+    });
+
+    if(result?.saved===true){
+      const previousBackupDate=D.settings.lastBackupAt;
+      D.settings.lastBackupAt=today();
+
+      if(persist()){
+        toast('Backup saved successfully. Keep the file somewhere safe.');
+      }else{
+        D.settings.lastBackupAt=previousBackupDate;
+        toast('The file was saved, but Ledger could not update the backup date.');
+      }
+    }else if(result?.cancelled===true){
+      toast('Backup cancelled. No backup date was recorded.');
     }else{
-      downloadBlob(file,file.name);
-      if(confirm('Ledger prepared the backup download. After checking your Downloads folder, confirm that the file is there.')){D.settings.lastBackupAt=today();if(persist())toast('Backup date recorded. Keep the file somewhere safe.');}
+      toast('Ledger could not confirm that the backup was saved.');
     }
-  }catch(e){if(e.name!=='AbortError')toast('Backup could not be shared or downloaded. No backup date was recorded.');}
+  }catch(e){
+    console.error('Ledger backup failed:',e);
+    toast('Backup could not be saved. No backup date was recorded.');
+  }
 }
+ 
 function importFile(el){
   const f=el.files&&el.files[0];if(!f)return;
   if(f.size>60*1024*1024){toast('This backup is larger than the 60 MB restore limit.');el.value='';return;}
