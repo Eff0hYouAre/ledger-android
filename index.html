@@ -64,7 +64,7 @@ input[type=file]{padding:9px;font-size:12px}input[type=date]{min-width:0}textare
 .notice{padding:14px 15px;border:1px solid color-mix(in srgb,var(--attention) 35%,var(--line));border-radius:16px;color:var(--attention);background:var(--attention-soft);margin:15px 0}.notice b{color:var(--ink)}
 .empty{text-align:center;color:var(--muted);padding:32px 18px;background:var(--surface);border:1px dashed var(--line);border-radius:18px;margin:12px 0}.empty:before{content:"✳";display:block;color:var(--primary);font-size:25px;margin-bottom:8px}
 .row{display:flex;justify-content:space-between;align-items:center;gap:12px}.divider{border:0;border-top:1px solid var(--line);margin:15px 0}.history{display:flex;justify-content:space-between;gap:10px;align-items:center;padding:12px 0;border-bottom:1px solid var(--line)}.history:last-child{border:0}
-.err{color:var(--danger);min-height:18px;font-size:13px}.photo{max-width:100%;border-radius:14px;margin-top:10px;border:1px solid var(--line)}.hidden{display:none!important}
+.err{color:var(--danger);min-height:18px;font-size:13px}.photo{max-width:100%;border-radius:14px;margin-top:10px;border:1px solid var(--line)}.conflict-data{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;color:var(--muted);background:var(--surface-2);padding:10px;border-radius:10px}.hidden{display:none!important}
 .person{display:flex;align-items:center;gap:12px}.avatar{width:44px;height:44px;border-radius:15px;display:grid;place-items:center;background:var(--mint);font-weight:850;color:var(--primary);flex:none}
 #toast{position:fixed;bottom:calc(145px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:11px 16px;border-radius:13px;display:none;z-index:10;max-width:90%;font-size:13px;box-shadow:var(--shadow)}
 .dashboard-intro{margin:4px 0 17px}.dashboard-intro p{color:var(--muted);margin:6px 0 0}.dashboard-label{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:11px;font-weight:750;text-transform:uppercase;letter-spacing:.7px}.net-card{padding:16px 17px;background:var(--surface);border:1px solid var(--line);border-radius:18px;margin-top:12px}.net-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 0;border-bottom:1px solid var(--line)}.net-row:last-child{border-bottom:0;padding-bottom:0}.net-row:first-child{padding-top:3px}.net-value{font-variant-numeric:tabular-nums;font-weight:800;text-align:right}.quick-actions{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin:15px 0}.quick-actions button{min-height:46px;border:1px solid var(--line);border-radius:14px;background:var(--surface);color:var(--ink);font-weight:750}.quick-actions button:first-child{background:var(--primary);border-color:var(--primary);color:var(--primary-ink)}
@@ -80,6 +80,82 @@ const dateAfter=days=>{const d=new Date();d.setDate(d.getDate()+days);return `${
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=n=>(Number(n)||0).toLocaleString('en-KE',{maximumFractionDigits:2});const money=(n,c)=>`${c} ${fmt(n)}`;
 const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
+const mergeId=(kind,id,origin)=>`${String(origin||'legacy')}:${kind}:${String(id)}`;
+function ensureMergeIds(data,origin){
+  const source=String(origin||data.installId||'legacy');
+  (data.people||[]).forEach(p=>{if(!p._ledgerMergeId)p._ledgerMergeId=mergeId('person',p.id,source)});
+  (data.items||[]).forEach(i=>{
+    if(!i._ledgerMergeId)i._ledgerMergeId=mergeId('debt',i.id,source);
+    (i.pays||[]).forEach(p=>{if(!p._ledgerMergeId)p._ledgerMergeId=mergeId('payment',`${i.id}:${p.id}`,source)});
+    (i.adjustments||[]).forEach(a=>{if(!a._ledgerMergeId)a._ledgerMergeId=mergeId('adjustment',`${i.id}:${a.id}`,source)});
+  });
+}
+function cloneData(value){return JSON.parse(JSON.stringify(value))}
+function addConflict(list,value){
+  const serialized=JSON.stringify(value);
+  if(!list.some(x=>JSON.stringify(x)===serialized))list.push(value);
+}
+function mergeHistories(current,incoming,key){
+  const result=Array.isArray(current)?current.map(x=>({...x})):[],byId=new Map(result.map((x,n)=>[x._ledgerMergeId||`${key}:current:${n}`,x]));
+  (incoming||[]).forEach((entry,n)=>{
+    const id=entry._ledgerMergeId||`${key}:incoming:${n}`,existing=byId.get(id);
+    if(!existing){const copy={...entry,_ledgerMergeId:id};result.push(copy);byId.set(id,copy)}
+    else if(JSON.stringify(existing)!==JSON.stringify(entry)){
+      existing._mergeConflicts=existing._mergeConflicts||[];
+      addConflict(existing._mergeConflicts,{...entry});
+    }
+  });
+  return result;
+}
+function mergeDatasets(current,incoming){
+  const candidate=cloneData(current),personByMerge=new Map(candidate.people.map(p=>[p._ledgerMergeId,p])),personIdMap=new Map();
+  incoming.people.forEach(person=>{
+    const existing=personByMerge.get(person._ledgerMergeId);
+    if(existing){
+      personIdMap.set(person.id,existing.id);
+      if(existing.name!==person.name||existing.phone!==person.phone){
+        existing._mergeConflicts=existing._mergeConflicts||[];
+        addConflict(existing._mergeConflicts,{name:person.name,phone:person.phone});
+      }
+    }else{
+      const copy={...person};
+      if(candidate.people.some(p=>p.id===copy.id))copy.id=uid();
+      candidate.people.push(copy);personByMerge.set(copy._ledgerMergeId,copy);personIdMap.set(person.id,copy.id);
+    }
+  });
+  const debtByMerge=new Map(candidate.items.map(i=>[i._ledgerMergeId,i]));
+  incoming.items.forEach(item=>{
+    const copy=cloneData(item);
+    copy.personId=personIdMap.get(item.personId)||item.personId;
+    const existing=debtByMerge.get(copy._ledgerMergeId);
+    if(!existing){
+      if(candidate.items.some(i=>i.id===copy.id))copy.id=uid();
+      candidate.items.push(copy);debtByMerge.set(copy._ledgerMergeId,copy);
+      return;
+    }
+    const core=['type','name','phone','cur','amount','rate','date','due','settled'];
+    const differences={};
+    core.forEach(k=>{if((existing[k]??'')!==(copy[k]??''))differences[k]=copy[k]});
+    if(Object.keys(differences).length){
+      existing._mergeConflicts=existing._mergeConflicts||[];
+      addConflict(existing._mergeConflicts,{fields:differences,updatedAt:copy.updatedAt||''});
+    }
+    if(copy.notes&&copy.notes!==existing.notes){
+      const notes=String(existing.notes||'').split('\n\n[Imported note]\n');
+      if(!notes.includes(copy.notes))existing.notes=[existing.notes,copy.notes].filter(Boolean).join('\n\n[Imported note]\n');
+    }
+    if(copy.photo&&copy.photo!==existing.photo){
+      existing._photoAlternates=existing._photoAlternates||[];
+      if(!existing._photoAlternates.includes(copy.photo))existing._photoAlternates.push(copy.photo);
+    }
+    existing.pays=mergeHistories(existing.pays,copy.pays,copy._ledgerMergeId+':payment');
+    existing.adjustments=mergeHistories(existing.adjustments,copy.adjustments,copy._ledgerMergeId+':adjustment');
+    if(copy.updatedAt&&(!existing.updatedAt||copy.updatedAt>existing.updatedAt))existing.updatedAt=copy.updatedAt;
+  });
+  // Validate the complete candidate and all person/debt relationships before storage is touched.
+  const checked=normalizeData({app:'Ledger',schemaVersion:2,people:candidate.people,items:candidate.items,settings:candidate.settings});
+  return {...candidate,...checked,pin:current.pin,installId:current.installId,settings:{...current.settings}};
+}
 function toast(s){const t=$('#toast');t.textContent=s;t.style.display='block';clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.style.display='none',3000)}
 function norm(s){return String(s||'').trim().toLocaleLowerCase()}
 function total(i){return Math.max(0,(+i.amount||0)*(1+(+i.rate||0)/100))}
@@ -97,32 +173,33 @@ function normalizeData(raw){
   if(raw.app&&raw.app!=='Ledger')throw Error('This backup belongs to a different app.');
   if(raw.schemaVersion!==undefined&&(!Number.isFinite(Number(raw.schemaVersion))||Number(raw.schemaVersion)>2||Number(raw.schemaVersion)<1))throw Error('This backup uses an unsupported Ledger data version.');
   if(raw.items.length>10000)throw Error('This backup contains too many debt records.');
+  const sourceTag=String(raw.installId||raw.originId||raw.exportedAt||'legacy');
   const people=Array.isArray(raw.people)?raw.people:[];
   const personIds=new Set();
-  const cleanPeople=people.map(p=>{
+  const cleanPeople=people.map((p,index)=>{
     if(!p||typeof p!=='object')throw Error('A person record is invalid.');
-    const id=String(p.id||uid()),name=String(p.name||'').trim();
+    const id=String(p.id||`legacy-person-${sourceTag}-${index}`),name=String(p.name||'').trim();
     if(!name)throw Error('A person is missing their name.');
     if(personIds.has(id))throw Error('Duplicate person ID found in backup.');
     personIds.add(id);return {...p,id,name,phone:String(p.phone||'')};
   });
   const itemIds=new Set();
-  const items=raw.items.map(x=>{
+  const items=raw.items.map((x,index)=>{
     if(!x||typeof x!=='object'||!Number.isFinite(Number(x.amount))||Number(x.amount)<=0||!['lent','owed'].includes(x.type))throw Error('A debt record is invalid.');
-    const id=String(x.id||uid());if(itemIds.has(id))throw Error('Duplicate debt record ID found in backup.');itemIds.add(id);
+    const id=String(x.id||`legacy-debt-${sourceTag}-${index}`);if(itemIds.has(id))throw Error('Duplicate debt record ID found in backup.');itemIds.add(id);
     const rate=x.rate===undefined?0:Number(x.rate);if(!Number.isFinite(rate)||rate<0||rate>1000)throw Error('A debt has an invalid interest rate.');
     if(x.pays!==undefined&&!Array.isArray(x.pays))throw Error('A payment history is invalid.');
     if(x.adjustments!==undefined&&!Array.isArray(x.adjustments))throw Error('A balance correction history is invalid.');
     const paymentIds=new Set();
-    const pays=(x.pays||[]).map(p=>{
+    const pays=(x.pays||[]).map((p,index)=>{
       if(!p||typeof p!=='object'||!Number.isFinite(Number(p.a))||Number(p.a)<=0||!validDate(String(p.d||'')))throw Error('A payment entry is invalid.');
-      const pid=String(p.id||uid());if(paymentIds.has(pid))throw Error('Duplicate payment ID found in a debt.');paymentIds.add(pid);
+      const pid=String(p.id||`legacy-payment-${sourceTag}-${index}`);if(paymentIds.has(pid))throw Error('Duplicate payment ID found in a debt.');paymentIds.add(pid);
       return {...p,id:pid,a:Number(p.a),d:String(p.d)};
     });
     const adjustmentIds=new Set();
-    const adjustments=(x.adjustments||[]).map(a=>{
+    const adjustments=(x.adjustments||[]).map((a,index)=>{
       if(!a||typeof a!=='object'||!Number.isFinite(Number(a.delta))||Number(a.delta)===0||!validDate(String(a.date||'')))throw Error('A balance correction is invalid.');
-      const aid=String(a.id||uid());if(adjustmentIds.has(aid))throw Error('Duplicate balance correction ID found in a debt.');adjustmentIds.add(aid);
+      const aid=String(a.id||`legacy-adjustment-${sourceTag}-${index}`);if(adjustmentIds.has(aid))throw Error('Duplicate balance correction ID found in a debt.');adjustmentIds.add(aid);
       return {...a,id:aid,delta:Number(a.delta),date:String(a.date),note:String(a.note||'')};
     });
     const photo=String(x.photo||'');if(photo.length>15*1024*1024)throw Error('A photo attachment is too large to restore.');
@@ -132,7 +209,7 @@ function normalizeData(raw){
   items.forEach(item=>{
     let person=personIds.has(item.personId)?cleanPeople.find(p=>p.id===item.personId):null;
     if(!person)person=cleanPeople.find(p=>norm(p.name)===norm(item.name)&&(!p.phone||!item.phone||p.phone===item.phone));
-    if(!person){person={id:uid(),name:item.name||'Unknown person',phone:item.phone||''};cleanPeople.push(person);personIds.add(person.id);}
+    if(!person){person={id:`legacy-person-${sourceTag}-debt-${item.id}`,name:item.name||'Unknown person',phone:item.phone||''};cleanPeople.push(person);personIds.add(person.id);}
     item.personId=person.id;
   });
   const incomingSettings=raw.settings&&typeof raw.settings==='object'?raw.settings:{};
@@ -149,13 +226,15 @@ function load(){
       const old=localStorage.getItem(OLDKEY);
       if(old){const oldData=JSON.parse(old),x=normalizeData(oldData);D.pin=oldData.pin||D.pin;D.items=x.items;D.people=x.people;D.settings={...D.settings,...x.settings};toast('Your previous records were upgraded.');}
     }
-    const before=lastPersistedJSON;ensurePeople();
+    const before=lastPersistedJSON;if(!D.installId)D.installId=uid();ensurePeople();ensureMergeIds(D,D.installId);
     if(!lastPersistedJSON)lastPersistedJSON=JSON.stringify(D);
     if(!before||JSON.stringify(D)!==before)persist();
   }catch(e){storageReadFailed=true;console.error(e);toast('Saved data could not be read. Do not clear app storage; restore from a backup before making changes.');}
   applyTheme();
 }
 function persist(){
+  if(!D.installId)D.installId=uid();
+  ensureMergeIds(D,D.installId);
   if(storageReadFailed){toast('Ledger could not read its saved records. Restore a valid backup before making changes.');return false;}
   D.schemaVersion=2;
   try{const next=JSON.stringify(D);localStorage.setItem(KEY,next);lastPersistedJSON=next;return true;}
@@ -206,7 +285,7 @@ function listPage(){return shell(`<div class="top"><div><p class="sub">YOUR RECO
 function peopleResultsMarkup(){const q=(V.query||'').toLowerCase(),people=D.people.filter(p=>`${p.name} ${p.phone}`.toLowerCase().includes(q)).sort((a,b)=>a.name.localeCompare(b.name));return people.length?people.map(p=>{const rows=D.items.filter(i=>i.personId===p.id&&isOpen(i)),lent={},owed={};rows.forEach(i=>{const o=i.type==='lent'?lent:owed;o[i.cur]=(o[i.cur]||0)+bal(i)});return `<div class="card item" role="button" tabindex="0" aria-label="Open person ${esc(p.name)}" onclick="go('person','${esc(p.id)}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();go('person','${esc(p.id)}')}"><div class="person"><div class="avatar" aria-hidden="true">${esc((p.name||'?').slice(0,1).toUpperCase())}</div><div style="flex:1"><b>${esc(p.name)}</b><div class="muted small">${esc(p.phone||'No phone number')}</div></div><b aria-hidden="true">›</b></div><div class="row" style="margin-top:12px;align-items:flex-start"><div><span class="muted small">Owes you</span>${Object.entries(lent).map(([c,n])=>`<div class="green"><b>${money(n,c)}</b></div>`).join('')||'<div class="muted">—</div>'}</div><div style="text-align:right"><span class="muted small">You owe</span>${Object.entries(owed).map(([c,n])=>`<div class="red"><b>${money(n,c)}</b></div>`).join('')||'<div class="muted">—</div>'}</div></div></div>`}).join(''):`<div class="empty">${q?'No matching people. Try another search.':'No people yet. People are added when you record a debt.'}</div>`}
 function refreshPeople(){const target=$('#people-results');if(target)target.innerHTML=peopleResultsMarkup()}
 function peoplePage(){return shell(`<div class="top"><div><p class="sub">CONTACTS & BALANCES</p><p class="brand">People</p></div><button class="iconbtn" onclick="go('home')">Home</button></div><label for="people-search">Search people</label><input id="people-search" type="search" aria-label="Search people by name or phone" placeholder="Name or phone number" value="${esc(V.query||'')}" oninput="V.query=this.value;refreshPeople()"><div id="people-results">${peopleResultsMarkup()}</div>`)}
-function personPage(){const p=D.people.find(x=>x.id===V.id);if(!p)return peoplePage();const rows=D.items.filter(i=>i.personId===p.id).sort((a,b)=>(b.date||'').localeCompare(a.date||''));return shell(`<button class="linkbtn" onclick="go('people')">← People</button><div class="person" style="margin:18px 0"><div class="avatar">${esc(p.name.slice(0,1).toUpperCase())}</div><div><h1 style="margin:0">${esc(p.name)}</h1><div class="muted">${esc(p.phone||'No phone number')}</div></div></div><div class="row"><h2>Debt history</h2><button class="linkbtn" onclick="personStatement('${p.id}')">Export statement</button></div>${rows.length?rows.map(itemCard).join(''):'<div class="empty">No debts for this person.</div>'}<button class="btn secondary" onclick="editPerson('${p.id}')">Edit person details</button><button class="btn secondary" onclick="newDebtForPerson('${p.id}')">＋ Add debt for this person</button>`) }
+function personPage(){const p=D.people.find(x=>x.id===V.id);if(!p)return peoplePage();const rows=D.items.filter(i=>i.personId===p.id).sort((a,b)=>(b.date||'').localeCompare(a.date||''));return shell(`<button class="linkbtn" onclick="go('people')">← People</button><div class="person" style="margin:18px 0"><div class="avatar">${esc(p.name.slice(0,1).toUpperCase())}</div><div><h1 style="margin:0">${esc(p.name)}</h1><div class="muted">${esc(p.phone||'No phone number')}</div></div></div>${(p._mergeConflicts||[]).length?`<div class="notice"><b>Imported profile differences</b><p class="small">Ledger kept the existing profile details and saved the imported alternatives here.</p><pre class="conflict-data">${esc(JSON.stringify(p._mergeConflicts,null,2))}</pre></div>`:''}<div class="row"><h2>Debt history</h2><button class="linkbtn" onclick="personStatement('${p.id}')">Export statement</button></div>${rows.length?rows.map(itemCard).join(''):'<div class="empty">No debts for this person.</div>'}<button class="btn secondary" onclick="editPerson('${p.id}')">Edit person details</button><button class="btn secondary" onclick="newDebtForPerson('${p.id}')">＋ Add debt for this person</button>`) }
 function newDebtForPerson(id){V={page:'form',personId:id};render();window.scrollTo(0,0)}
 function chooseType(type){
   if(!['lent','owed'].includes(type))return;
@@ -233,7 +312,7 @@ function formPage(){
 function readPhoto(el){const f=el.files&&el.files[0];if(!f)return;if(f.size>8*1024*1024){toast('Choose a photo smaller than 8 MB.');el.value='';return}const r=new FileReader();r.onload=()=>{const im=new Image();im.onload=()=>{const scale=Math.min(1,1000/Math.max(im.width,im.height)),c=document.createElement('canvas');c.width=Math.round(im.width*scale);c.height=Math.round(im.height*scale);c.getContext('2d').drawImage(im,0,0,c.width,c.height);photoDraft=c.toDataURL('image/jpeg',.65);toast('Photo ready')};im.src=r.result};r.readAsDataURL(f)}
 function findOrCreatePerson(name,phone,preferred){let p=preferred&&D.people.find(x=>x.id===preferred);if(!p)p=D.people.find(x=>norm(x.name)===norm(name)&&(!phone||!x.phone||x.phone===phone));if(!p){p={id:uid(),name,phone};D.people.push(p)}else{p.name=name;if(phone)p.phone=phone}return p}
 function saveDebt(){const val=id=>$('#f-'+id).value.trim(),name=val('name'),amount=+val('amount'),err=$('#form-error');if(!name){err.textContent='Enter the person\'s name.';return}if(!(amount>0)||!Number.isFinite(amount)){err.textContent='Enter an amount greater than zero.';return}const old=V.id?D.items.find(x=>x.id===V.id):null,person=findOrCreatePerson(name,val('phone'),old?.personId||V.personId);const x={...(old||{}),id:old?.id||uid(),personId:person.id,type:chosenType||(old?.type||tab),name,phone:val('phone'),amount,cur:val('cur'),rate:+val('rate')||0,date:val('date')||today(),due:val('due'),notes:val('notes'),photo:photoDraft||(old?.photo||''),pays:old?.pays||[],adjustments:old?.adjustments||[],settled:old?.settled||false,updatedAt:new Date().toISOString()};if(old)Object.assign(old,x);else D.items.push(x);chosenType=null;if(persist()){tab=x.type;go('detail',x.id)}}
-function detailPage(){const i=D.items.find(x=>x.id===V.id);if(!i)return listPage();const d=dueInfo(i),p=progress(i),ph=(i.phone||'').replace(/\D/g,'').replace(/^0/,'254');return shell(`<button class="linkbtn" onclick="go('list')">← Back to debts</button><div class="row" style="margin-top:14px"><h1>${esc(i.name)}</h1><span class="pill ${d.cls}">${d.label}</span></div><p class="muted">${i.type==='lent'?'They owe you':'You owe them'} · ${esc(i.phone||'No phone')}</p><section class="card"><span class="muted small">Remaining balance</span><span class="amount ${i.type==='lent'?'green':'red'}" style="font-size:28px;margin:3px 0 8px">${money(bal(i),i.cur)}</span><div class="progress"><i style="width:${p}%"></i></div><div class="row small muted"><span>${money(paid(i),i.cur)} repaid</span><b>${Math.round(p)}% paid</b></div><hr class="divider"><div class="row small"><span class="muted">Original amount</span><b>${money(i.amount,i.cur)}</b></div>${i.rate?`<div class="row small"><span class="muted">Flat interest (${i.rate}%)</span><b>${money(i.amount*i.rate/100,i.cur)}</b></div>`:''}<div class="row small"><span class="muted">Total due</span><b>${money(total(i),i.cur)}</b></div>${adjustments(i)?`<div class="row small"><span class="muted">Balance adjustments</span><b>${money(adjustments(i),i.cur)}</b></div>`:''}<div class="row small"><span class="muted">Date recorded</span><b>${esc(i.date||'—')}</b></div><div class="row small"><span class="muted">Due date</span><b>${esc(i.due||'Not set')}</b></div>${i.notes?`<p>${esc(i.notes)}</p>`:''}${i.photo?`<img class="photo" src="${i.photo}" alt="Debt proof">`:''}</section>${i.phone?`<div class="grid2"><a class="btn secondary" href="tel:${esc(i.phone)}">Call</a><a class="btn secondary" href="https://wa.me/${esc(ph)}" target="_blank" rel="noopener">WhatsApp</a></div>`:''}<div class="row"><h2>Payments</h2>${isOpen(i)?`<button class="linkbtn" onclick="showPaymentForm('${i.id}')">＋ Add payment</button>`:''}</div>${i.pays.length?i.pays.map((x,k)=>`<div class="history"><div><b>${money(x.a,i.cur)}</b><div class="muted small">${esc(x.d)}</div></div><button class="linkbtn" onclick="editPayment('${i.id}',${k})">Edit</button></div>`).join(''):'<p class="muted small">No payments recorded yet.</p>'}<div id="payment-form"></div>${(i.adjustments||[]).length?`<h2>Balance corrections</h2>${i.adjustments.map((a,k)=>`<div class="history"><div><b>${a.delta>=0?'+':''}${money(a.delta,i.cur)}</b><div class="muted small">${esc(a.date)} · ${esc(a.note||'Adjustment')}</div></div><button class="linkbtn" onclick="removeAdjustment('${i.id}',${k})">Remove</button></div>`).join('')}`:''}<button class="btn secondary" onclick="adjustBalance('${i.id}')">Correct balance</button><button class="btn secondary" onclick="go('form','${i.id}')">Edit debt details</button><button class="btn secondary" onclick="toggleSettled('${i.id}')">${i.settled?'Reopen debt':'Mark as settled'}</button><button class="btn secondary" onclick="statement('${i.id}')">Export this debt statement</button><button class="btn danger" onclick="deleteDebt('${i.id}')">Delete debt</button>`) }
+function detailPage(){const i=D.items.find(x=>x.id===V.id);if(!i)return listPage();const d=dueInfo(i),p=progress(i),ph=(i.phone||'').replace(/\D/g,'').replace(/^0/,'254');return shell(`<button class="linkbtn" onclick="go('list')">← Back to debts</button><div class="row" style="margin-top:14px"><h1>${esc(i.name)}</h1><span class="pill ${d.cls}">${d.label}</span></div><p class="muted">${i.type==='lent'?'They owe you':'You owe them'} · ${esc(i.phone||'No phone')}</p><section class="card"><span class="muted small">Remaining balance</span><span class="amount ${i.type==='lent'?'green':'red'}" style="font-size:28px;margin:3px 0 8px">${money(bal(i),i.cur)}</span><div class="progress"><i style="width:${p}%"></i></div><div class="row small muted"><span>${money(paid(i),i.cur)} repaid</span><b>${Math.round(p)}% paid</b></div><hr class="divider"><div class="row small"><span class="muted">Original amount</span><b>${money(i.amount,i.cur)}</b></div>${i.rate?`<div class="row small"><span class="muted">Flat interest (${i.rate}%)</span><b>${money(i.amount*i.rate/100,i.cur)}</b></div>`:''}<div class="row small"><span class="muted">Total due</span><b>${money(total(i),i.cur)}</b></div>${adjustments(i)?`<div class="row small"><span class="muted">Balance adjustments</span><b>${money(adjustments(i),i.cur)}</b></div>`:''}<div class="row small"><span class="muted">Date recorded</span><b>${esc(i.date||'—')}</b></div><div class="row small"><span class="muted">Due date</span><b>${esc(i.due||'Not set')}</b></div>${i.notes?`<p>${esc(i.notes)}</p>`:''}${i.photo?`<img class="photo" src="${i.photo}" alt="Debt proof">`:''}</section>${(i._mergeConflicts||[]).length?`<div class="notice"><b>Imported debt differences</b><p class="small">Ledger kept the current debt details and retained the differing imported values below.</p><pre class="conflict-data">${esc(JSON.stringify(i._mergeConflicts,null,2))}</pre></div>`:''}${(i._photoAlternates||[]).length?`<section class="card"><b>Other imported photos</b>${i._photoAlternates.map(src=>`<img class="photo" src="${src}" alt="Alternative imported debt evidence">`).join('')}</section>`:''}${i.phone?`<div class="grid2"><a class="btn secondary" href="tel:${esc(i.phone)}">Call</a><a class="btn secondary" href="https://wa.me/${esc(ph)}" target="_blank" rel="noopener">WhatsApp</a></div>`:''}<div class="row"><h2>Payments</h2>${isOpen(i)?`<button class="linkbtn" onclick="showPaymentForm('${i.id}')">＋ Add payment</button>`:''}</div>${i.pays.length?i.pays.map((x,k)=>`<div class="history"><div><b>${money(x.a,i.cur)}</b><div class="muted small">${esc(x.d)}</div>${(x._mergeConflicts||[]).length?`<pre class="conflict-data">${esc(JSON.stringify(x._mergeConflicts,null,2))}</pre>`:''}</div><button class="linkbtn" onclick="editPayment('${i.id}',${k})">Edit</button></div>`).join(''):'<p class="muted small">No payments recorded yet.</p>'}<div id="payment-form"></div>${(i.adjustments||[]).length?`<h2>Balance corrections</h2>${i.adjustments.map((a,k)=>`<div class="history"><div><b>${a.delta>=0?'+':''}${money(a.delta,i.cur)}</b><div class="muted small">${esc(a.date)} · ${esc(a.note||'Adjustment')}</div></div><button class="linkbtn" onclick="removeAdjustment('${i.id}',${k})">Remove</button></div>`).join('')}`:''}<button class="btn secondary" onclick="adjustBalance('${i.id}')">Correct balance</button><button class="btn secondary" onclick="go('form','${i.id}')">Edit debt details</button><button class="btn secondary" onclick="toggleSettled('${i.id}')">${i.settled?'Reopen debt':'Mark as settled'}</button><button class="btn secondary" onclick="statement('${i.id}')">Export this debt statement</button><button class="btn danger" onclick="deleteDebt('${i.id}')">Delete debt</button>`) }
 function showPaymentForm(id,k){const i=D.items.find(x=>x.id===id),p=k===undefined?null:i.pays[k];$('#payment-form').innerHTML=`<section class="card"><h3>${p?'Edit payment':'Record a payment'}</h3><label for="pay-amount">Amount (${esc(i.cur)})</label><input id="pay-amount" type="number" min="0.01" step="0.01" inputmode="decimal" value="${p?p.a:''}" placeholder="Amount paid"><label for="pay-date">Payment date</label><input id="pay-date" type="date" value="${p?p.d:today()}"><button class="btn" onclick="savePayment('${id}',${k===undefined?'null':k})">Save payment</button><button class="btn secondary" onclick="$('#payment-form').innerHTML=''">Cancel</button></section>`;$('#payment-form').scrollIntoView({behavior:'smooth',block:'center'});$('#pay-amount')?.focus({preventScroll:true})}
 function editPayment(id,k){showPaymentForm(id,k)}function savePayment(id,k){const i=D.items.find(x=>x.id===id),a=+$('#pay-amount').value,d=$('#pay-date').value||today();if(!(a>0)){toast('Enter a payment above zero.');return}const available=bal(i)+(k===null?0:(+i.pays[k]?.a||0));if(a>available+0.005){toast('Payment is greater than the remaining balance.');return}if(k===null){i.pays.push({id:uid(),a,d})}else{i.pays[k]={...i.pays[k],a,d}}if(bal(i)<=.005)i.settled=true;else if(i.settled)i.settled=false;i.updatedAt=new Date().toISOString();persist();render()}
 function removeAdjustment(id,k){if(!confirm('Remove this balance correction? The debt balance will change.'))return;const i=D.items.find(x=>x.id===id);i.adjustments.splice(k,1);persist();render()}
@@ -245,10 +324,12 @@ function downloadBlob(blob,name){const url=URL.createObjectURL(blob),a=document.
 
 async function backup(){
   toast('Preparing your Ledger backup…');
+  if(!persist()){toast('Backup stopped because Ledger could not save its record identifiers.');return;}
 
   const payload={
     app:'Ledger',
     schemaVersion:2,
+    installId:D.installId,
     exportedAt:new Date().toISOString(),
     people:D.people,
     items:D.items,
@@ -297,15 +378,34 @@ function importFile(el){
   reader.onload=()=>{
     try{
       const raw=JSON.parse(reader.result),x=normalizeData(raw);
-      if(!confirm(`Restore ${x.items.length} debt records and ${x.people.length} people? This replaces the records currently on this phone. Export a backup of your current records first if you may need them.`)){el.value='';return;}
-      const candidate={...D,schemaVersion:2,people:x.people,items:x.items,settings:{...D.settings,...x.settings}};
-      // Preserve the PIN already on this installation; backups never contain PIN data.
+      const choice=prompt('Choose how to restore this backup:\\n\\nMERGE — add records and histories without replacing your current records (recommended).\\n\\nREPLACE — replace your current people and debt records.\\n\\nCANCEL — make no changes.','MERGE');
+      if(choice===null||choice.trim().toUpperCase()==='CANCEL'){toast('Restore cancelled. No changes made.');return;}
+      const mode=choice.trim().toUpperCase();
+      if(!['MERGE','REPLACE'].includes(mode)){toast('Restore cancelled. Enter MERGE, REPLACE or CANCEL.');return;}
+      if(mode==='REPLACE'&&!confirm(`Replace all ${D.items.length} current debt records and ${D.people.length} people with ${x.items.length} imported debt records and ${x.people.length} people? This cannot be undone unless you have a separate backup.`)){toast('Replace cancelled. No changes made.');return;}
+      const importOrigin=String(raw.installId||raw.originId||(raw.exportedAt?`legacy-${raw.exportedAt}`:'legacy'));
+      ensureMergeIds(x,importOrigin);
+      const base=cloneData(D);
+      let candidate;
+      if(mode==='MERGE'){
+        candidate=mergeDatasets(base,x);
+      }else{
+        const checked=normalizeData({app:'Ledger',schemaVersion:2,people:x.people,items:x.items,settings:base.settings});
+        candidate={...base,...checked,pin:base.pin,installId:base.installId,settings:{...base.settings}};
+      }
+      candidate.schemaVersion=2;
+      ensureMergeIds(candidate,candidate.installId);
       const serialized=JSON.stringify(candidate);
-      localStorage.setItem(KEY,serialized); // Commit to storage before changing the live app state.
-      D=candidate;lastPersistedJSON=serialized;storageReadFailed=false;applyTheme();toast('Backup restored successfully.');
+      if(!serialized||serialized.length>100*1024*1024)throw Error('The restored data is too large to store safely.');
+      // localStorage is the commit point. Live state changes only after this succeeds.
+      localStorage.setItem(KEY,serialized);
+      D=candidate;lastPersistedJSON=serialized;storageReadFailed=false;applyTheme();
+      toast(mode==='MERGE'?'Backup merged successfully.':'Backup replaced successfully.');
       if(D.pin)go('home');else go('lock');
-    }catch(e){console.error('Ledger restore failed',e);toast('Restore failed: '+(e.message||'The backup could not be saved. Existing records were not replaced.'));}
-    finally{el.value='';}
+    }catch(e){
+      console.error('Ledger restore failed',e);
+      toast('Restore failed: '+(e.message||'The backup could not be saved. Existing records were not replaced.'));
+    }finally{el.value='';}
   };
   toast('Reading and validating backup…');reader.readAsText(f);
 }
@@ -313,7 +413,7 @@ function statementText(items,personName){const lines=['LEDGER STATEMENT',`Person
 function shareOrDownload(text,name){const file=new File([text],name,{type:'text/plain'});if(navigator.share&&navigator.canShare&&navigator.canShare({files:[file]})){navigator.share({files:[file],title:'Ledger statement'}).catch(()=>downloadBlob(file,name))}else downloadBlob(file,name)}
 function statement(id){const i=D.items.find(x=>x.id===id);shareOrDownload(statementText([i],i.name),`ledger-${i.name.replace(/[^a-z0-9]+/gi,'-')}-${today()}.txt`)}
 function personStatement(id){const p=D.people.find(x=>x.id===id),items=D.items.filter(i=>i.personId===id);shareOrDownload(statementText(items,p.name),`ledger-statement-${p.name.replace(/[^a-z0-9]+/gi,'-')}-${today()}.txt`)}
-function settingsPage(){const opts=[['0','Off'],['7','Weekly'],['14','Every 2 weeks'],['30','Monthly'],['60','Every 2 months'],['90','Every 3 months']];return shell(`<button class="linkbtn" onclick="go('home')">← Home</button><h1>Settings</h1><p class="muted small">Make Ledger feel right for the way you keep records.</p><section class="card"><h2 style="margin-top:0">Appearance</h2><label for="theme">Theme</label><select id="theme" onchange="D.settings.theme=this.value;applyTheme();if(!persist())render()"><option value="system" ${D.settings.theme==='system'?'selected':''}>Use phone setting</option><option value="light" ${D.settings.theme==='light'?'selected':''}>Light</option><option value="dark" ${D.settings.theme==='dark'?'selected':''}>Dark</option></select></section><section class="card"><h2 style="margin-top:0">Backup reminders</h2><p class="muted small">Ledger can remind you when you open the app. Notifications while the app is closed are not enabled.</p><label for="backup-frequency">Remind me to back up</label><select id="backup-frequency" onchange="D.settings.backupReminderDays=+this.value;persist();render()">${opts.map(([v,l])=>`<option value="${v}" ${+D.settings.backupReminderDays===+v?'selected':''}>${l}</option>`).join('')}</select><p class="muted small">Last successful backup: ${D.settings.lastBackupAt||'Not yet backed up'}</p><button class="btn" onclick="backup()">Create JSON backup</button><hr class="divider"><h2>Restore a backup</h2><p class="muted small">Select a Ledger JSON file. The backup includes people, debts, payment histories, balance corrections, notes, settings and attached photos. It does not contain your PIN. Existing records are replaced only after validation and a successful save.</p><label for="restore-file">Choose backup file</label><input id="restore-file" type="file" accept=".json,application/json" onchange="importFile(this)"></section><section class="card"><h2 style="margin-top:0">PIN protection</h2><label for="pin-new">New PIN</label><input id="pin-new" type="password" inputmode="numeric" maxlength="6" autocomplete="new-password" placeholder="4–6 digits"><label for="pin-confirm">Confirm new PIN</label><input id="pin-confirm" type="password" inputmode="numeric" maxlength="6" autocomplete="new-password" placeholder="Repeat your PIN"><button class="btn secondary" onclick="changePin()">Change PIN</button><button class="btn secondary" onclick="V={page:'lock'};render()">Lock now</button><p class="muted small">Your records are stored on this phone. The PIN controls access to Ledger; it does not encrypt the stored records.</p></section>`) }
+function settingsPage(){const opts=[['0','Off'],['7','Weekly'],['14','Every 2 weeks'],['30','Monthly'],['60','Every 2 months'],['90','Every 3 months']];return shell(`<button class="linkbtn" onclick="go('home')">← Home</button><h1>Settings</h1><p class="muted small">Make Ledger feel right for the way you keep records.</p><section class="card"><h2 style="margin-top:0">Appearance</h2><label for="theme">Theme</label><select id="theme" onchange="D.settings.theme=this.value;applyTheme();if(!persist())render()"><option value="system" ${D.settings.theme==='system'?'selected':''}>Use phone setting</option><option value="light" ${D.settings.theme==='light'?'selected':''}>Light</option><option value="dark" ${D.settings.theme==='dark'?'selected':''}>Dark</option></select></section><section class="card"><h2 style="margin-top:0">Backup reminders</h2><p class="muted small">Ledger can remind you when you open the app. Notifications while the app is closed are not enabled.</p><label for="backup-frequency">Remind me to back up</label><select id="backup-frequency" onchange="D.settings.backupReminderDays=+this.value;persist();render()">${opts.map(([v,l])=>`<option value="${v}" ${+D.settings.backupReminderDays===+v?'selected':''}>${l}</option>`).join('')}</select><p class="muted small">Last successful backup: ${D.settings.lastBackupAt||'Not yet backed up'}</p><button class="btn" onclick="backup()">Create JSON backup</button><hr class="divider"><h2>Restore a backup</h2><p class="muted small">Select a Ledger JSON file. Merge is recommended and keeps your current records while adding imported records and histories. Replace is available with an extra confirmation. Your PIN and current device settings are kept.</p><label for="restore-file">Choose backup file</label><input id="restore-file" type="file" accept=".json,application/json" onchange="importFile(this)"></section><section class="card"><h2 style="margin-top:0">PIN protection</h2><label for="pin-new">New PIN</label><input id="pin-new" type="password" inputmode="numeric" maxlength="6" autocomplete="new-password" placeholder="4–6 digits"><label for="pin-confirm">Confirm new PIN</label><input id="pin-confirm" type="password" inputmode="numeric" maxlength="6" autocomplete="new-password" placeholder="Repeat your PIN"><button class="btn secondary" onclick="changePin()">Change PIN</button><button class="btn secondary" onclick="V={page:'lock'};render()">Lock now</button><p class="muted small">Your records are stored on this phone. The PIN controls access to Ledger; it does not encrypt the stored records.</p></section>`) }
 async function changePin(){const a=$('#pin-new').value,b=$('#pin-confirm').value;if(!/^\d{4,6}$/.test(a)||a!==b){toast('Enter matching PINs of 4–6 digits.');return}D.pin=await hash(a);if(persist())toast('PIN updated.')}
 function lockPage(){return shell(`<div style="padding-top:12vh;max-width:440px;margin:auto"><p class="sub">PERSONAL FINANCIAL ORGANISER</p><h1 style="font-size:36px;letter-spacing:-1.2px"><span class="brand-mark" aria-hidden="true">L</span>Ledger</h1><p class="muted">${D.pin?'Enter your PIN to unlock your records.':'Create a PIN to keep your records private from casual access.'}</p><section class="card"><label for="pin1">PIN</label><input id="pin1" type="password" inputmode="numeric" maxlength="6" autocomplete="current-password" placeholder="4–6 digits"><label for="pin2" class="${D.pin?'hidden':''}">Confirm PIN</label><input id="pin2" type="password" inputmode="numeric" maxlength="6" autocomplete="new-password" placeholder="Confirm PIN" class="${D.pin?'hidden':''}"><p id="lock-error" class="err" role="alert"></p><button class="btn" onclick="unlock()">${D.pin?'Unlock Ledger':'Create PIN'}</button></section><section class="card"><h2 style="margin-top:0">Restore your records</h2><p class="muted small">Reinstalled Ledger? Select a JSON backup to restore your records, then create a new PIN if needed.</p><label for="restore-lock-file">Backup file</label><input id="restore-lock-file" type="file" accept=".json,application/json" onchange="importFile(this)"></section></div>`,false)}
 async function unlock(){const a=$('#pin1').value,e=$('#lock-error');if(!/^\d{4,6}$/.test(a)){e.textContent='Use 4 to 6 digits.';return}if(!D.pin){if(a!==$('#pin2').value){e.textContent='PINs do not match.';return}D.pin=await hash(a);if(persist())go('home');else e.textContent='Could not save your PIN. Check available phone storage and try again.'}else if(await hash(a)===D.pin)go('home');else{e.textContent='Incorrect PIN.';$('#pin1').value=''}}
