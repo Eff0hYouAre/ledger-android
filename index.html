@@ -70,7 +70,21 @@ input[type=file]{padding:9px;font-size:12px}input[type=date]{min-width:0}textare
 .dashboard-intro{margin:4px 0 17px}.dashboard-intro p{color:var(--muted);margin:6px 0 0}.dashboard-label{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:11px;font-weight:750;text-transform:uppercase;letter-spacing:.7px}.net-card{padding:16px 17px;background:var(--surface);border:1px solid var(--line);border-radius:18px;margin-top:12px}.net-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 0;border-bottom:1px solid var(--line)}.net-row:last-child{border-bottom:0;padding-bottom:0}.net-row:first-child{padding-top:3px}.net-value{font-variant-numeric:tabular-nums;font-weight:800;text-align:right}.quick-actions{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin:15px 0}.quick-actions button{min-height:46px;border:1px solid var(--line);border-radius:14px;background:var(--surface);color:var(--ink);font-weight:750}.quick-actions button:first-child{background:var(--primary);border-color:var(--primary);color:var(--primary-ink)}
 @media(max-width:380px){.app{padding-left:14px;padding-right:14px}.card{padding:14px}.summary{gap:8px}.summary .card{padding:13px}.amount{font-size:18px}.brand{font-size:26px}.grid2{gap:8px}.itemtop>div:last-child{min-width:100px}.fab{right:14px;padding:12px 17px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition:none!important;animation:none!important}}
-</style></head><body><div id="app"></div><div id="toast" role="status"></div>
+
+.restore-overlay{position:fixed;inset:0;z-index:30;background:rgba(12,18,14,.62);display:flex;align-items:center;justify-content:center;padding:18px}
+.restore-modal{width:100%;max-width:480px;max-height:min(88vh,760px);overflow:auto;background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:22px;padding:20px;box-shadow:0 18px 60px rgba(0,0,0,.28)}
+.restore-modal h2{margin:0 0 7px;font-size:21px;letter-spacing:-.4px}
+.restore-modal .restore-meta{font-size:12px;color:var(--muted);overflow-wrap:anywhere;margin-bottom:15px}
+.restore-modal .restore-section{border:1px solid var(--line);background:var(--surface-2);border-radius:14px;padding:12px 13px;margin:12px 0}
+.restore-modal .restore-section h3{margin:0 0 8px;font-size:13px}
+.restore-stat{display:flex;justify-content:space-between;gap:12px;padding:5px 0;font-size:13px}
+.restore-stat strong{font-variant-numeric:tabular-nums;text-align:right}
+.restore-note{font-size:12px;color:var(--muted);line-height:1.45;margin:10px 0}
+.restore-actions{display:grid;gap:8px;margin-top:16px}
+.restore-actions .btn{margin:0}
+.restore-actions .btn.secondary{color:var(--ink)}
+.restore-warning{border-color:color-mix(in srgb,var(--danger) 40%,var(--line))!important;background:var(--danger-soft)!important}
+</style></head><body><div id="app"></div><div id="toast" role="status"></div><div id="restore-layer"></div>
 <script>
 'use strict';
 const $=s=>document.querySelector(s),KEY='ledger.v2',OLDKEY='ledger.v1';
@@ -370,6 +384,159 @@ async function backup(){
   }
 }
  
+let pendingImport=null;
+function historyCount(items,key){
+  return (items||[]).reduce((sum,item)=>sum+(Array.isArray(item[key])?item[key].length:0),0);
+}
+function conflictCount(data){
+  let count=0;
+  const add=x=>{if(x&&Array.isArray(x._mergeConflicts))count+=x._mergeConflicts.length};
+  (data.people||[]).forEach(add);
+  (data.items||[]).forEach(item=>{
+    add(item);
+    (item.pays||[]).forEach(add);
+    (item.adjustments||[]).forEach(add);
+  });
+  return count;
+}
+function mergePreviewStats(current,candidate,incoming){
+  const peopleAdded=candidate.people.length-current.people.length;
+  const debtsAdded=candidate.items.length-current.items.length;
+  const paymentsAdded=historyCount(candidate.items,'pays')-historyCount(current.items,'pays');
+  const correctionsAdded=historyCount(candidate.items,'adjustments')-historyCount(current.items,'adjustments');
+  return{
+    peopleAdded,debtsAdded,paymentsAdded,correctionsAdded,
+    peopleExisting:Math.max(0,incoming.people.length-peopleAdded),
+    debtsExisting:Math.max(0,incoming.items.length-debtsAdded),
+    paymentsExisting:Math.max(0,historyCount(incoming.items,'pays')-paymentsAdded),
+    correctionsExisting:Math.max(0,historyCount(incoming.items,'adjustments')-correctionsAdded),
+    conflicts:Math.max(0,conflictCount(candidate)-conflictCount(current))
+  };
+}
+function statRow(label,value){
+  return `<div class="restore-stat"><span>${esc(label)}</span><strong>${esc(value)}</strong></div>`;
+}
+function closeRestoreModal(){
+  $('#restore-layer').innerHTML='';
+}
+function cancelImport(){
+  pendingImport=null;closeRestoreModal();
+  document.querySelectorAll('input[type=file]').forEach(el=>{el.value='';});
+}
+function showImportPreview(){
+  if(!pendingImport)return;
+  const {file,raw,data,stats}=pendingImport;
+  const date=raw.exportedAt?String(raw.exportedAt):'Not recorded in this backup';
+  const legacyWarning=(!raw.installId&&!raw.originId)
+    ?'This backup has no installation identifier. Ledger will use the available record IDs to identify matches; duplicate detection may be less reliable for older backups.':'';
+  $('#restore-layer').innerHTML=`
+    <div class="restore-overlay" role="presentation">
+      <section class="restore-modal" role="dialog" aria-modal="true" aria-labelledby="restore-title">
+        <h2 id="restore-title">Review this backup</h2>
+        <div class="restore-meta">${esc(file.name)}<br>Backup date: ${esc(date)}</div>
+        <div class="restore-section">
+          <h3>What's in the backup</h3>
+          ${statRow('People',data.people.length)}
+          ${statRow('Debt records',data.items.length)}
+          ${statRow('Payments',historyCount(data.items,'pays'))}
+          ${statRow('Balance corrections',historyCount(data.items,'adjustments'))}
+        </div>
+        <div class="restore-section">
+          <h3>If you merge</h3>
+          ${statRow('People to add',stats.peopleAdded)}
+          ${statRow('Debt records to add',stats.debtsAdded)}
+          ${statRow('Payments to add',stats.paymentsAdded)}
+          ${statRow('Corrections to add',stats.correctionsAdded)}
+          ${statRow('Existing people not added',stats.peopleExisting)}
+          ${statRow('Existing debt records not added',stats.debtsExisting)}
+          ${statRow('Existing payments not added',stats.paymentsExisting)}
+          ${statRow('Existing corrections not added',stats.correctionsExisting)}
+          ${statRow('Conflicts to retain',stats.conflicts)}
+        </div>
+        <p class="restore-note">Merge keeps the records already on this phone. It adds records and history that Ledger identifies as missing. When matching records contain different details, Ledger keeps the current details and retains the imported differences as conflicts.</p>
+        ${legacyWarning?`<p class="restore-note">${esc(legacyWarning)}</p>`:''}
+        <div class="restore-actions">
+          <button class="btn" onclick="confirmImport('MERGE')">Merge backup</button>
+          <button class="btn secondary" onclick="confirmImport('REPLACE')">Replace current records…</button>
+          <button class="btn secondary" onclick="cancelImport()">Cancel</button>
+        </div>
+      </section>
+    </div>`;
+}
+function showImportCompletion(mode,stats,previous){
+  const body=mode==='MERGE'?`
+    <h2 id="restore-title">Merge complete</h2>
+    <p class="restore-note">Your backup has been merged with the records on this phone.</p>
+    <div class="restore-section">
+      ${statRow('People added',stats.peopleAdded)}
+      ${statRow('Debt records added',stats.debtsAdded)}
+      ${statRow('Payments added',stats.paymentsAdded)}
+      ${statRow('Balance corrections added',stats.correctionsAdded)}
+      ${statRow('Already present — people',stats.peopleExisting)}
+      ${statRow('Already present — debt records',stats.debtsExisting)}
+      ${statRow('Already present — payments',stats.paymentsExisting)}
+      ${statRow('Already present — corrections',stats.correctionsExisting)}
+      ${statRow('Conflicting details retained',stats.conflicts)}
+    </div>
+    <p class="restore-note">Your existing records, PIN and device settings were kept. Check any retained conflicts if the imported and current details differ.</p>`:`
+    <h2 id="restore-title">Restore complete</h2>
+    <p class="restore-note">The backup records have replaced the people and debt records previously on this phone.</p>
+    <div class="restore-section">
+      ${statRow('Previous people replaced',previous.people)}
+      ${statRow('Previous debt records replaced',previous.items)}
+      ${statRow('People restored',stats.people)}
+      ${statRow('Debt records restored',stats.items)}
+      ${statRow('Payments restored',stats.payments)}
+      ${statRow('Balance corrections restored',stats.corrections)}
+    </div>
+    <p class="restore-note">Your current PIN and device settings were kept.</p>`;
+  $('#restore-layer').innerHTML=`<div class="restore-overlay"><section class="restore-modal" role="dialog" aria-modal="true" aria-labelledby="restore-title">${body}<div class="restore-actions"><button class="btn" onclick="finishImportReport()">${mode==='MERGE'?'Done':'Continue'}</button></div></section></div>`;
+  pendingImport={...pendingImport,afterMode:mode};
+}
+function finishImportReport(){
+  const mode=pendingImport?.afterMode;
+  pendingImport=null;closeRestoreModal();
+  if(D.pin)go('home');else go('lock');
+}
+function confirmImport(mode){
+  if(!pendingImport)return;
+  const {raw,data}=pendingImport;
+  if(mode==='REPLACE'){
+    const ok=confirm(`Replace the ${D.people.length} people and ${D.items.length} debt records currently on this phone with ${data.people.length} people and ${data.items.length} debt records from this backup? Current people and debt records will be removed. This cannot be undone unless you have a separate backup. Your PIN and device settings will remain.`);
+    if(!ok)return;
+  }
+  try{
+    const base=cloneData(D);
+    let candidate,report;
+    if(mode==='MERGE'){
+      candidate=mergeDatasets(base,data);
+      report=mergePreviewStats(base,candidate,data);
+    }else{
+      const checked=normalizeData({app:'Ledger',schemaVersion:2,people:data.people,items:data.items,settings:base.settings});
+      candidate={...base,...checked,pin:base.pin,installId:base.installId,settings:{...base.settings}};
+      report={
+        people:data.people.length,items:data.items.length,
+        payments:historyCount(data.items,'pays'),
+        corrections:historyCount(data.items,'adjustments')
+      };
+    }
+    candidate.schemaVersion=2;
+    ensureMergeIds(candidate,candidate.installId);
+    const serialized=JSON.stringify(candidate);
+    if(!serialized||serialized.length>100*1024*1024)throw Error('The restored data is too large to store safely.');
+    // localStorage is the commit point. Live state changes only after this succeeds.
+    localStorage.setItem(KEY,serialized);
+    D=candidate;lastPersistedJSON=serialized;storageReadFailed=false;applyTheme();
+    const previous={people:base.people.length,items:base.items.length};
+    showImportCompletion(mode,report,previous);
+  }catch(e){
+    console.error('Ledger restore failed',e);
+    closeRestoreModal();pendingImport=null;
+    toast('Restore failed: '+(e.message||'The backup could not be saved. Existing records were not replaced.'));
+  }finally{
+    document.querySelectorAll('input[type=file]').forEach(el=>{el.value='';});
+  }
+}
 function importFile(el){
   const f=el.files&&el.files[0];if(!f)return;
   if(f.size>60*1024*1024){toast('This backup is larger than the 60 MB restore limit.');el.value='';return;}
@@ -377,35 +544,19 @@ function importFile(el){
   reader.onerror=()=>{toast('The selected backup file could not be read.');el.value='';};
   reader.onload=()=>{
     try{
-      const raw=JSON.parse(reader.result),x=normalizeData(raw);
-      const choice=prompt('Choose how to restore this backup:\\n\\nMERGE — add records and histories without replacing your current records (recommended).\\n\\nREPLACE — replace your current people and debt records.\\n\\nCANCEL — make no changes.','MERGE');
-      if(choice===null||choice.trim().toUpperCase()==='CANCEL'){toast('Restore cancelled. No changes made.');return;}
-      const mode=choice.trim().toUpperCase();
-      if(!['MERGE','REPLACE'].includes(mode)){toast('Restore cancelled. Enter MERGE, REPLACE or CANCEL.');return;}
-      if(mode==='REPLACE'&&!confirm(`Replace all ${D.items.length} current debt records and ${D.people.length} people with ${x.items.length} imported debt records and ${x.people.length} people? This cannot be undone unless you have a separate backup.`)){toast('Replace cancelled. No changes made.');return;}
+      const raw=JSON.parse(reader.result),data=normalizeData(raw);
+      if(storageReadFailed)throw Error('Ledger could not read its current records. Do not restore over them until you have recovered a valid backup.');
       const importOrigin=String(raw.installId||raw.originId||(raw.exportedAt?`legacy-${raw.exportedAt}`:'legacy'));
-      ensureMergeIds(x,importOrigin);
-      const base=cloneData(D);
-      let candidate;
-      if(mode==='MERGE'){
-        candidate=mergeDatasets(base,x);
-      }else{
-        const checked=normalizeData({app:'Ledger',schemaVersion:2,people:x.people,items:x.items,settings:base.settings});
-        candidate={...base,...checked,pin:base.pin,installId:base.installId,settings:{...base.settings}};
-      }
-      candidate.schemaVersion=2;
-      ensureMergeIds(candidate,candidate.installId);
-      const serialized=JSON.stringify(candidate);
-      if(!serialized||serialized.length>100*1024*1024)throw Error('The restored data is too large to store safely.');
-      // localStorage is the commit point. Live state changes only after this succeeds.
-      localStorage.setItem(KEY,serialized);
-      D=candidate;lastPersistedJSON=serialized;storageReadFailed=false;applyTheme();
-      toast(mode==='MERGE'?'Backup merged successfully.':'Backup replaced successfully.');
-      if(D.pin)go('home');else go('lock');
+      ensureMergeIds(data,importOrigin);
+      const previewCandidate=mergeDatasets(cloneData(D),data);
+      const stats=mergePreviewStats(D,previewCandidate,data);
+      pendingImport={file:f,raw,data,stats};
+      showImportPreview();
     }catch(e){
-      console.error('Ledger restore failed',e);
-      toast('Restore failed: '+(e.message||'The backup could not be saved. Existing records were not replaced.'));
-    }finally{el.value='';}
+      console.error('Ledger restore validation failed',e);
+      toast('Could not prepare this backup: '+(e.message||'The file may be invalid.'));
+      el.value='';
+    }
   };
   toast('Reading and validating backup…');reader.readAsText(f);
 }
